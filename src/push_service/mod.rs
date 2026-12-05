@@ -1,9 +1,10 @@
+use base64::prelude::*;
 use std::{sync::LazyLock, time::Duration};
 
 use crate::{
     configuration::{Endpoint, ServiceCredentials, SignalServers},
+    grpc::GrpcChannels,
     prelude::ServiceConfiguration,
-    utils::serde_device_id_vec,
     websocket::{SignalWebSocket, WebSocketType},
 };
 
@@ -14,7 +15,8 @@ use reqwest_websocket::Upgrade;
 use serde::{Deserialize, Serialize};
 use tracing::{debug_span, Instrument};
 
-pub const KEEPALIVE_TIMEOUT_SECONDS: Duration = Duration::from_secs(55);
+/// See `WS_KEEP_ALIVE_INTERVAL` in libsignal-net
+pub const KEEPALIVE_TIMEOUT_SECONDS: Duration = Duration::from_secs(30);
 pub static DEFAULT_DEVICE_ID: LazyLock<libsignal_core::DeviceId> =
     LazyLock::new(|| libsignal_core::DeviceId::try_from(1).unwrap());
 
@@ -56,19 +58,14 @@ pub enum AvatarWrite<C> {
     NoAvatar,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct MismatchedDevices {
-    #[serde(with = "serde_device_id_vec")]
     pub missing_devices: Vec<DeviceId>,
-    #[serde(with = "serde_device_id_vec")]
     pub extra_devices: Vec<DeviceId>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct StaleDevices {
-    #[serde(with = "serde_device_id_vec")]
     pub stale_devices: Vec<DeviceId>,
 }
 
@@ -78,6 +75,7 @@ pub struct PushService {
     cfg: ServiceConfiguration,
     credentials: Option<HttpAuth>,
     client: reqwest::Client,
+    user_agent: String,
 }
 
 impl PushService {
@@ -94,10 +92,9 @@ impl PushService {
         }
 
         let client = reqwest::ClientBuilder::new()
-            .tls_certs_only([reqwest::Certificate::from_pem(
-                cfg.certificate_authority.as_bytes(),
-            )
-            .unwrap()])
+            .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
+                reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
+            }))
             .connect_timeout(Duration::from_secs(10))
             // Not a total timeout: attachments take as long as they take to transfer.
             .read_timeout(Duration::from_secs(65))
@@ -111,6 +108,7 @@ impl PushService {
             cfg,
             credentials: credentials.and_then(|c| c.authorization()),
             client,
+            user_agent: user_agent.as_ref().to_owned(),
         }
     }
 
@@ -160,9 +158,9 @@ impl PushService {
             builder = builder.header(*key, *value);
         }
 
-        if let Some(credentials) = credentials {
-            builder =
-                builder.basic_auth(credentials.login(), credentials.password);
+        if let Some(credentials) = &credentials {
+            builder = builder
+                .basic_auth(credentials.login(), credentials.password.clone());
         }
 
         let ws = builder
@@ -173,20 +171,80 @@ impl PushService {
             .instrument(span.clone())
             .await?;
 
+        let grpc = GrpcChannels::new(
+            &self.cfg,
+            credentials.and_then(|c| c.authorization()).as_ref(),
+            &self.user_agent,
+        )?;
         let unidentified_push_service = PushService {
             servers: self.servers,
             cfg: self.cfg.clone(),
             credentials: None,
             client: self.client.clone(),
+            user_agent: self.user_agent.clone(),
         };
         let (ws, task) = SignalWebSocket::new(
             ws,
+            grpc,
             keepalive_path.to_owned(),
             unidentified_push_service,
         );
         let task = task.instrument(span);
         tokio::task::spawn(task);
         Ok(ws)
+    }
+
+    /// v2: under v1 the server answers with an empty body.
+    pub(crate) async fn put_group(
+        &mut self,
+        credentials: HttpAuth,
+        group: crate::proto::Group,
+    ) -> Result<crate::proto::GroupResponse, ServiceError> {
+        use protobuf::ProtobufRequestBuilderExt;
+        self.request(
+            Method::PUT,
+            Endpoint::storage("/v2/groups/"),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .protobuf(group)
+        .map_err(|_| ServiceError::GroupsV2Error)?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
+    }
+
+    /// The invite link's password lets a non-member in, or ask in. v2: under
+    /// v1 the server answers with the bare `GroupChange`.
+    pub(crate) async fn patch_group(
+        &mut self,
+        credentials: HttpAuth,
+        actions: crate::proto::group_change::Actions,
+        invite_link_password: Option<&[u8]>,
+    ) -> Result<crate::proto::GroupChangeResponse, ServiceError> {
+        use protobuf::ProtobufRequestBuilderExt;
+        let path = match invite_link_password {
+            Some(password) => format!(
+                "/v2/groups/?inviteLinkPassword={}",
+                BASE64_URL_SAFE_NO_PAD.encode(password)
+            ),
+            None => "/v2/groups/".into(),
+        };
+        self.request(
+            Method::PATCH,
+            Endpoint::storage(path),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .protobuf(actions)
+        .map_err(|_| ServiceError::GroupsV2Error)?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
     }
 
     pub(crate) async fn get_group(
@@ -196,6 +254,44 @@ impl PushService {
         self.request(
             Method::GET,
             Endpoint::storage("/v1/groups/"),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
+    }
+
+    pub(crate) async fn get_group_join_info(
+        &mut self,
+        credentials: HttpAuth,
+        invite_link_password: &[u8],
+    ) -> Result<crate::proto::GroupJoinInfo, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage(format!(
+                "/v1/groups/join/{}",
+                BASE64_URL_SAFE_NO_PAD.encode(invite_link_password)
+            )),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
+    }
+
+    pub(crate) async fn get_group_avatar_upload_form(
+        &mut self,
+        credentials: HttpAuth,
+    ) -> Result<crate::proto::AvatarUploadAttributes, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage("/v1/groups/avatar/form"),
             HttpAuthOverride::Identified(credentials),
         )?
         .send()

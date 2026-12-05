@@ -65,6 +65,9 @@ pub type SendMessageResult = Result<SentMessage, MessageSenderError>;
 #[derive(Debug, Clone)]
 pub struct SentMessage {
     pub recipient: ServiceId,
+    /// The recipient's devices it went to, to answer retry requests only
+    /// from them.
+    pub devices: Vec<DeviceId>,
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
@@ -239,8 +242,8 @@ where
         // TODO: we can actually store the upload spec to be able to resume the upload later
         // if it fails or stalls (= we should at least split the API calls so clients can decide what to do)
         let attachment_upload_form = self
-            .service
-            .get_attachment_v4_upload_attributes()
+            .identified_ws
+            .get_attachment_upload_form(contents.len() as u64)
             .instrument(tracing::trace_span!("requesting upload attributes"))
             .await?;
 
@@ -518,8 +521,6 @@ where
                 {
                     error!(%error, "failed to send a synchronization message");
                 }
-            } else {
-                error!("could not create sync message from a group message")
             }
         }
 
@@ -599,6 +600,15 @@ where
     ) -> SendMessageResult {
         trace!("trying to send a message");
 
+        // The server only accepts group send tokens for sealed sender to a PNI.
+        if matches!(recipient, ServiceId::Pni(_))
+            && unidentified_access.take().is_some()
+        {
+            tracing::warn!(
+                "unidentified access given for a PNI recipient, sending unsealed"
+            );
+        }
+
         use prost::Message;
 
         let mut content = content_body.clone().into_proto();
@@ -628,6 +638,10 @@ where
                 return Err(MessageSenderError::NoMessagesToSend);
             };
 
+            let devices = messages
+                .iter()
+                .map(|message| message.destination_device_id)
+                .collect();
             let messages = OutgoingPushMessages {
                 destination: recipient,
                 timestamp,
@@ -635,7 +649,10 @@ where
                 online,
             };
 
-            let send = if let Some(unidentified) = &unidentified_access {
+            let send = if recipient == self.local_aci {
+                tracing::debug!("sending sync");
+                self.identified_ws.send_sync_messages(messages).await
+            } else if let Some(unidentified) = &unidentified_access {
                 tracing::debug!("sending via unidentified");
                 self.unidentified_ws
                     .send_messages_unidentified(messages, unidentified)
@@ -650,6 +667,7 @@ where
                     tracing::debug!("message sent!");
                     return Ok(SentMessage {
                         recipient,
+                        devices,
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
