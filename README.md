@@ -7,7 +7,13 @@ A Rust version of the [libsignal-service-java][lsj] library which implements the
 
 ## Fork notes
 
-This fork carries one change on top of upstream, not yet merged there: `storage_service.rs` preserves keys when reading items, needed by signal-purple. It lives as a normal commit on `main` (not a pinned rev), so it rebases cleanly with future upstream syncs.
+This fork carries these changes on top of upstream, not yet merged there. They live as normal commits on `main` (not a pinned rev), so upstream syncs are plain merges.
+
+- `storage_service.rs` preserves keys when reading items, needed by signal-purple.
+- `messagepipe.rs` acknowledges an envelope only once the consumer polls for the next one, so an envelope that was not processed is redelivered.
+- Archived sessions are preserved.
+
+Last upstream sync: 2026-12-05, up to `bd40cb49` (the revision upstream presage pins). The fork's batch pre-key save methods were dropped in that sync: upstream's `store_one_time_pre_key_bundle` covers them.
 
 ## Usage
 
@@ -44,7 +50,7 @@ which offers a more comprehensive suite of phonenumber validation routines and c
 
 ### Note on supported Rust versions
 
-`libsignal-protocol` is the core library that implements the Signal protocol, and it has a minimum supported Rust version (MSRV) of **Rust 1.89** and therefore dictates the MSRV of `libsignal-service-rs`.
+`libsignal-protocol` is the core library that implements the Signal protocol, and it has a minimum supported Rust version (MSRV) of **Rust 1.93.1** and therefore dictates the MSRV of `libsignal-service-rs`.
 
 `libsignal-service-rs` is also at the core of [Whisperfish][whisperfish], a SailfishOS application. The SailfishOS Rust compiler updates seldomly, and since it currently is **Rust 1.75**, we have to support that version as well by the mean of a fork of `libsignal-protocol` that is compatible with Rust 1.75.
 

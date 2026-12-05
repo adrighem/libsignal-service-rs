@@ -13,13 +13,12 @@ use serde::Deserialize;
 use tracing::{debug, trace};
 use url::Url;
 
-use super::response::error_mapper;
 use crate::{
     configuration::Endpoint, prelude::AttachmentIdentifier,
     proto::AttachmentPointer, push_service::HttpAuthOverride,
 };
 
-use super::{response::SignalServiceResponse, PushService, ServiceError};
+use super::{PushService, ServiceError};
 
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -33,8 +32,23 @@ pub struct AttachmentV2UploadAttributes {
     signature: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl From<crate::proto::AvatarUploadAttributes>
+    for AttachmentV2UploadAttributes
+{
+    fn from(form: crate::proto::AvatarUploadAttributes) -> Self {
+        Self {
+            key: form.key,
+            credential: form.credential,
+            acl: form.acl,
+            algorithm: form.algorithm,
+            date: form.date,
+            policy: form.policy,
+            signature: form.signature,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct AttachmentUploadForm {
     pub cdn: u32,
     pub key: String,
@@ -59,14 +73,6 @@ pub struct ResumeInfo {
 pub struct AttachmentDownload<R> {
     pub stream: R,
     pub content_length: Option<u64>,
-}
-
-// Signal-Server: controllers/AttachmentControllerV4.java:102
-// (GET /v4/attachments/form/upload)
-error_mapper! {
-    get_attachment_upload_form_errors:
-        // 413: attachment too large, AttachmentControllerV4.java:111
-        PAYLOAD_TOO_LARGE => AttachmentTooLarge,
 }
 
 impl PushService {
@@ -132,23 +138,6 @@ impl PushService {
             stream: response_stream,
             content_length,
         })
-    }
-
-    pub(crate) async fn get_attachment_v4_upload_attributes(
-        &mut self,
-    ) -> Result<AttachmentUploadForm, ServiceError> {
-        self.request(
-            Method::GET,
-            Endpoint::service("/v4/attachments/form/upload"),
-            HttpAuthOverride::NoOverride,
-        )?
-        .send()
-        .await?
-        .service_error_for_status_with(get_attachment_upload_form_errors)
-        .await?
-        .json()
-        .await
-        .map_err(Into::into)
     }
 
     #[tracing::instrument(skip(self), level=tracing::Level::TRACE)]
