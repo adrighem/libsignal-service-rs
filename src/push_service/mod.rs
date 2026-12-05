@@ -88,6 +88,9 @@ impl PushService {
 
         // Use the ring provider except if the application already installed one.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
+            // Newer rustls deprecates ring for lacking post-quantum key exchange. Its
+            // replacement, aws-lc-rs, changes what downstream packagers must build.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
 
